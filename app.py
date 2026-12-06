@@ -26,7 +26,7 @@ def limpiar():
 
 st.title("📄 Combinador de PDFs")
 st.write("Combina páginas de un PDF en parejas verticales (una arriba, otra abajo).")
-modo = st.radio("Patrón de combinación", list(MODOS), format_func=MODOS.get, horizontal=True)
+modo = st.radio("Patrón de combinación", list(MODOS), format_func=MODOS.get, horizontal=True, index=list(MODOS).index("mitad"))
 
 archivos = st.file_uploader(
     "Sube uno o varios PDFs",
