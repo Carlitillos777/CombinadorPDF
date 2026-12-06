@@ -1,7 +1,9 @@
-import io
 import os
+import shutil
+import tempfile
 import time
 import zipfile
+from pathlib import Path
 
 import pikepdf
 import streamlit as st
@@ -12,6 +14,15 @@ from combinador import MODOS, combinar
 st.set_page_config(page_title="Combinador de PDFs", page_icon="📄", layout="wide")
 st.session_state.setdefault("uploader_key", 0)
 st.session_state.setdefault("resultados", [])
+
+
+def limpiar():
+    """Borra del disco los resultados anteriores de esta sesión."""
+    carpeta = st.session_state.pop("carpeta", None)
+    if carpeta:
+        shutil.rmtree(carpeta, ignore_errors=True)
+    st.session_state.resultados = []
+
 
 st.title("📄 Combinador de PDFs")
 st.write("Combina páginas de un PDF en parejas verticales (una arriba, otra abajo).")
@@ -25,7 +36,7 @@ archivos = st.file_uploader(
 )
 
 if not archivos:
-    st.session_state.resultados = []
+    limpiar()
     st.info("👆 Sube uno o varios archivos PDF para comenzar")
     st.markdown("""
 ---
@@ -54,23 +65,28 @@ with st.expander(f"📋 Ver los {len(archivos)} archivo(s) subido(s)"):
     st.markdown("\n".join(f"{i}. {a.name}" for i, a in enumerate(archivos, 1)))
 
 
-def procesar(archivo, barra):
+def procesar(archivo, carpeta, barra):
     inicio = time.time()
+    nombre = f"{os.path.splitext(archivo.name)[0]}_Combinado.pdf"
+    ruta = os.path.join(carpeta, nombre)
     progreso = lambda i, n: barra.progress(i / n, text=f"{archivo.name}: {i}/{n}")
-    with Pdf.open(io.BytesIO(archivo.getvalue())) as origen, combinar(origen, progreso, modo) as salida:
-        buffer = io.BytesIO()
-        salida.save(buffer, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    archivo.seek(0)
+    # Se lee directamente del archivo subido y se guarda en disco: sin copias extra en memoria.
+    with Pdf.open(archivo) as origen, combinar(origen, progreso, modo) as salida:
+        salida.save(ruta, compress_streams=True, object_stream_mode=pikepdf.ObjectStreamMode.generate)
         pares = len(salida.pages)
-    return {
-        "nombre": f"{os.path.splitext(archivo.name)[0]}_Combinado.pdf",
-        "nombre_original": archivo.name,
-        "datos": buffer.getvalue(),
-        "tiempo": time.time() - inicio,
-        "pares": pares,
-    }
+    return {"nombre": nombre, "nombre_original": archivo.name, "ruta": ruta, "tiempo": time.time() - inicio, "pares": pares}
+
+
+def leer(ruta):
+    """Se pasa a download_button: el archivo solo se carga en memoria cuando alguien pulsa descargar."""
+    return lambda: Path(ruta).read_bytes()
 
 
 if st.button("🚀 Procesar todos los PDFs", type="primary"):
+    limpiar()
+    # ponytail: si la sesión se abandona la carpeta queda en /tmp hasta que el servidor se reinicia.
+    carpeta = st.session_state.carpeta = tempfile.mkdtemp(prefix="combinador_")
     resultados = []
     general = st.progress(0.0)
     inicio = time.time()
@@ -78,9 +94,14 @@ if st.button("🚀 Procesar todos los PDFs", type="primary"):
         for n, archivo in enumerate(archivos):
             general.progress(n / len(archivos), text=f"Procesando {n + 1}/{len(archivos)}: {archivo.name}")
             try:
-                resultados.append(procesar(archivo, st.progress(0.0, text=archivo.name)))
+                resultados.append(procesar(archivo, carpeta, st.progress(0.0, text=archivo.name)))
             except Exception as e:
                 st.error(f"❌ {archivo.name}: {e}")
+    if len(resultados) > 1:
+        # PDFs ya comprimidos: ZIP_STORED evita gastar CPU sin ganar tamaño. Escrito en disco, no en memoria.
+        with zipfile.ZipFile(os.path.join(carpeta, "PDFs_Combinados.zip"), "w", zipfile.ZIP_STORED) as zf:
+            for r in resultados:
+                zf.write(r["ruta"], r["nombre"])
     general.progress(1.0, text=f"✅ Procesamiento completado en {time.time() - inicio:.2f}s")
     if not resultados:
         st.warning("⚠️ No se procesó ningún archivo correctamente")
@@ -94,16 +115,13 @@ if resultados:
     st.success(f"🎉 {len(resultados)} archivo(s) procesado(s) correctamente")
 
     if len(resultados) > 1:
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            for r in resultados:
-                zf.writestr(r["nombre"], r["datos"])
         st.download_button(
             "📦 Descargar todos (ZIP)",
-            data=zip_buffer.getvalue(),
+            data=leer(os.path.join(st.session_state.carpeta, "PDFs_Combinados.zip")),
             file_name="PDFs_Combinados.zip",
             mime="application/zip",
             type="primary",
+            on_click="ignore",
         )
         st.divider()
 
@@ -120,8 +138,9 @@ if resultados:
     col2.metric("Pares procesados", sel["pares"])
     st.download_button(
         f"⬇️ Descargar {sel['nombre']}",
-        data=sel["datos"],
+        data=leer(sel["ruta"]),
         file_name=sel["nombre"],
         mime="application/pdf",
         width="stretch",
+        on_click="ignore",
     )
