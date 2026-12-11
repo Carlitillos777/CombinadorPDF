@@ -8,6 +8,7 @@ from pathlib import Path
 import pikepdf
 import streamlit as st
 from pikepdf import Pdf
+from streamlit.runtime.scriptrunner import get_script_run_ctx
 
 from combinador import MODOS, combinar
 
@@ -17,11 +18,15 @@ st.session_state.setdefault("resultados", [])
 
 
 def limpiar():
-    """Borra del disco los resultados anteriores de esta sesión."""
+    """Borra del disco los resultados anteriores de esta sesión y los de sesiones abandonadas (> 1 h)."""
     carpeta = st.session_state.pop("carpeta", None)
     if carpeta:
         shutil.rmtree(carpeta, ignore_errors=True)
     st.session_state.resultados = []
+    # /tmp puede estar en memoria (tmpfs): no dejar que se acumulen carpetas de pestañas cerradas.
+    for vieja in Path(tempfile.gettempdir()).glob("combinador_*"):
+        if time.time() - vieja.stat().st_mtime > 3600:
+            shutil.rmtree(vieja, ignore_errors=True)
 
 
 st.title("📄 Combinador de PDFs")
@@ -58,6 +63,10 @@ El resultado son páginas del doble de altura con dos páginas del documento ori
 col1, col2 = st.columns([3, 1])
 col1.info(f"📁 {len(archivos)} archivo(s) subido(s)")
 if col2.button("🗑️ Borrar todos", width="stretch"):
+    # Cambiar el key vacía el widget, pero Streamlit sigue guardando los PDFs subidos en memoria
+    # hasta que se cierra la sesión. Hay que borrarlos a mano o la memoria crece con cada lote.
+    ctx = get_script_run_ctx()
+    ctx.uploaded_file_mgr.remove_session_files(ctx.session_id)
     st.session_state.uploader_key += 1
     st.rerun()
 
@@ -121,7 +130,6 @@ if resultados:
             file_name="PDFs_Combinados.zip",
             mime="application/zip",
             type="primary",
-            on_click="ignore",
         )
         st.divider()
 
@@ -142,5 +150,4 @@ if resultados:
         file_name=sel["nombre"],
         mime="application/pdf",
         width="stretch",
-        on_click="ignore",
     )
