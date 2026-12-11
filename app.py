@@ -1,6 +1,7 @@
 import os
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -10,7 +11,10 @@ import streamlit as st
 from pikepdf import Pdf
 from streamlit.runtime.scriptrunner import get_script_run_ctx
 
-from combinador import MODOS, combinar
+from combinador import MB, MODOS, combinar, memoria_libre_mb, memoria_necesaria_mb
+
+AVISO_LOTE_MB = 300  # avisar si lo subido supera esto
+AVISO_LIBRE_MB = 300  # avisar si al servidor le queda menos que esto
 
 st.set_page_config(page_title="Combinador de PDFs", page_icon="📄", layout="wide")
 st.session_state.setdefault("uploader_key", 0)
@@ -74,6 +78,30 @@ with st.expander(f"📋 Ver los {len(archivos)} archivo(s) subido(s)"):
     st.markdown("\n".join(f"{i}. {a.name}" for i, a in enumerate(archivos, 1)))
 
 
+def tamano(archivo):
+    return archivo.getbuffer().nbytes
+
+
+total_mb = sum(map(tamano, archivos)) / MB
+if total_mb > AVISO_LOTE_MB:
+    st.warning(
+        f"⚠️ Has subido {total_mb:.0f} MB en total. El servidor tiene poca memoria: "
+        "si falla, procesa los archivos en tandas más pequeñas."
+    )
+libre = memoria_libre_mb()
+if libre is not None and libre < AVISO_LIBRE_MB:
+    st.warning(
+        f"⚠️ Al servidor le quedan solo {libre} MB de memoria. Pulsa «Borrar todos» "
+        "o recarga la página para liberarla antes de procesar."
+    )
+
+
+@st.cache_resource
+def candado():
+    """Compartido por todas las sesiones: solo se procesa un lote a la vez en el servidor."""
+    return threading.Lock()
+
+
 def procesar(archivo, carpeta, barra):
     inicio = time.time()
     nombre = f"{os.path.splitext(archivo.name)[0]}_Combinado.pdf"
@@ -99,13 +127,30 @@ if st.button("🚀 Procesar todos los PDFs", type="primary"):
     resultados = []
     general = st.progress(0.0)
     inicio = time.time()
-    with st.expander("📊 Ver detalles de procesamiento"):
-        for n, archivo in enumerate(archivos):
-            general.progress(n / len(archivos), text=f"Procesando {n + 1}/{len(archivos)}: {archivo.name}")
-            try:
-                resultados.append(procesar(archivo, carpeta, st.progress(0.0, text=archivo.name)))
-            except Exception as e:
-                st.error(f"❌ {archivo.name}: {e}")
+    lock = candado()
+    # Dos personas procesando a la vez duplican el pico de memoria: se hace por turnos.
+    if not lock.acquire(blocking=False):
+        with st.spinner("⏳ Otra persona está procesando PDFs. Esperando turno..."):
+            lock.acquire()
+    try:
+        with st.expander("📊 Ver detalles de procesamiento"):
+            for n, archivo in enumerate(archivos):
+                general.progress(n / len(archivos), text=f"Procesando {n + 1}/{len(archivos)}: {archivo.name}")
+                necesaria, libre = memoria_necesaria_mb(tamano(archivo)), memoria_libre_mb()
+                if libre is not None and libre < necesaria:
+                    st.error(
+                        f"❌ {archivo.name}: no hay memoria suficiente (necesita ~{necesaria} MB, "
+                        f"quedan {libre} MB). Procésalo solo o en otro momento."
+                    )
+                    continue
+                try:
+                    resultados.append(procesar(archivo, carpeta, st.progress(0.0, text=archivo.name)))
+                except MemoryError:
+                    st.error(f"❌ {archivo.name}: el archivo es demasiado grande para la memoria del servidor.")
+                except Exception as e:
+                    st.error(f"❌ {archivo.name}: {e}")
+    finally:
+        lock.release()
     if len(resultados) > 1:
         # PDFs ya comprimidos: ZIP_STORED evita gastar CPU sin ganar tamaño. Escrito en disco, no en memoria.
         with zipfile.ZipFile(os.path.join(carpeta, "PDFs_Combinados.zip"), "w", zipfile.ZIP_STORED) as zf:

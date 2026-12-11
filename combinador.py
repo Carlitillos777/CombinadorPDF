@@ -4,7 +4,11 @@ Modos:
 - "alterno": (1,3), (2,4), (5,7), (6,8)...
 - "mitad":   con 60 páginas, (1,31), (2,32), ... (30,60)
 """
+from pathlib import Path
+
 from pikepdf import Pdf, Rectangle
+
+MB = 1024 * 1024
 
 MODOS = {
     "alterno": "Alterno: 1+3, 2+4, 5+7, 6+8...",
@@ -42,7 +46,50 @@ def combinar(origen, progreso=None, modo="alterno"):
     return salida
 
 
+def memoria_necesaria_mb(tamano_bytes):
+    """Memoria extra estimada para combinar un PDF de ese tamaño.
+
+    Medido: un PDF de 173 MB usa ~190 MB extra. Se deja margen por si el PDF es más complejo.
+    """
+    # ponytail: estimación fija; si aun así hay OOM, subir el factor o el margen.
+    return int(tamano_bytes / MB * 1.5) + 100
+
+
+def memoria_libre_mb():
+    """MB que quedan antes de que el servidor mate la app, o None si no se puede saber.
+
+    Usa el límite del contenedor (cgroup v2 o v1) y la memoria libre del sistema; el menor de los dos.
+    """
+    libres = []
+    try:
+        info = dict(linea.split(":", 1) for linea in Path("/proc/meminfo").read_text().splitlines())
+        libres.append(int(info["MemAvailable"].split()[0]) // 1024)
+    except (OSError, KeyError, ValueError):
+        pass
+    cg = Path("/sys/fs/cgroup")
+    for limite, uso, stat, cache in (
+        ("memory.max", "memory.current", "memory.stat", "inactive_file"),
+        ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes", "memory/memory.stat", "total_inactive_file"),
+    ):
+        try:
+            texto = (cg / limite).read_text().strip()
+            if texto == "max":
+                break
+            # La caché de archivos inactiva se libera sola antes de un OOM: no cuenta como usada.
+            stats = dict(linea.split() for linea in (cg / stat).read_text().splitlines())
+            usado = int((cg / uso).read_text()) - int(stats.get(cache, 0))
+            libres.append((int(texto) - usado) // MB)
+            break
+        except (OSError, ValueError):
+            continue
+    return min(libres) if libres else None
+
+
 if __name__ == "__main__":
+    assert memoria_necesaria_mb(173 * MB) >= 190
+    libre = memoria_libre_mb()
+    assert libre is None or libre > 0, libre
+
     assert pares(8) == [(0, 2), (1, 3), (4, 6), (5, 7)]
     assert pares(7) == [(0, 2), (1, 3), (4, 6)]
     assert pares(2) == []
